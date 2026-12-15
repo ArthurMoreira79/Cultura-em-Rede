@@ -15,52 +15,32 @@
 (function () {
   'use strict';
 
-  /* ---------- 1. Estado e persistência ---------- */
+  /* ---------- 1. Estado e comunicação com a API ---------- */
 
-  // Módulo de armazenamento isolado com escopo privado (sem chaves literais expostas)
-  const Armazenamento = (() => {
-    const _storageKey = btoa('cultura_rede_slz_v2');
+  let db = { usuarios: [], posts: [], sessao: null };
+  let carregandoInicial = true;
 
-    return {
-      obter(dadosIniciais) {
-        try {
-          const bruto = localStorage.getItem(_storageKey);
-          if (bruto) {
-            const dados = JSON.parse(bruto);
-            if (dados && Array.isArray(dados.usuarios) && Array.isArray(dados.posts)) {
-              return dados;
-            }
-          }
-        } catch (e) { /* ambiente sem suporte a localStorage */ }
-        const inicial = JSON.parse(JSON.stringify(dadosIniciais));
-        try { localStorage.setItem(_storageKey, JSON.stringify(inicial)); } catch (e) {}
-        return inicial;
-      },
-      gravar(dados) {
-        try {
-          localStorage.setItem(_storageKey, JSON.stringify(dados));
-          return true;
-        } catch (e) {
-          return false;
-        }
-      },
-      redefinir(dadosIniciais) {
-        const inicial = JSON.parse(JSON.stringify(dadosIniciais));
-        try { localStorage.setItem(_storageKey, JSON.stringify(inicial)); } catch (e) {}
-        return inicial;
-      }
-    };
-  })();
-
-  function salvar() {
-    if (!Armazenamento.gravar(db)) {
-      aviso('Não foi possível salvar: o espaço do navegador acabou. Tente uma foto menor.', true);
-      return false;
-    }
-    return true;
+  function sincronizarUsuarioNaLista(user) {
+    if (!user) return;
+    const idx = db.usuarios.findIndex(u => u.id === user.id);
+    if (idx >= 0) db.usuarios[idx] = user;
+    else db.usuarios.push(user);
   }
 
-  let db = Armazenamento.obter(window.DADOS_INICIAIS);
+  async function carregarDados() {
+    try {
+      const dados = await window.CulturaAPI.fetchBootstrap();
+      db.usuarios = dados.usuarios;
+      db.posts = dados.posts;
+      db.sessao = dados.sessao;
+      if (dados.me) sincronizarUsuarioNaLista(dados.me);
+    } catch (err) {
+      aviso(err.message || 'Não foi possível carregar os dados do servidor.', true);
+    } finally {
+      carregandoInicial = false;
+      renderizar();
+    }
+  }
 
   const TECNICAS = [
     'Azulejaria', 'Fibra de Buriti', 'Bordado de Bumba Boi', 'Cerâmica',
@@ -1032,9 +1012,9 @@
   }
 
   const acoes = {
-    'sair'() {
+    async 'sair'() {
+      await window.CulturaAPI.logout();
       db.sessao = null;
-      salvar();
       ui.comentariosAbertos.clear();
       ui.filtro = 'Todas';
       aviso('Sessão encerrada.');
@@ -1047,13 +1027,6 @@
         email.value = 'maria@culturaemrede.com';
         senha.value = '123456';
       }
-    },
-    'restaurar'() {
-      if (!confirm('Deseja restaurar as obras e perfis de demonstração de São Luís? Dados criados localmente serão redefinidos.')) return;
-      db = Armazenamento.redefinir(window.DADOS_INICIAIS);
-      ui.comentariosAbertos.clear();
-      irPara('#/inicio');
-      aviso('Dados de São Luís restaurados com sucesso!');
     },
     'filtrar'(el) {
       ui.filtro = el.dataset.valor || 'Todas';
@@ -1091,18 +1064,22 @@
       if (e) e.stopPropagation();
       abrirModalObra(el.dataset.id);
     },
-    'excluir-obra'(el, e) {
+    async 'excluir-obra'(el, e) {
       if (e) e.stopPropagation();
       const p = db.posts.find(x => x.id === el.dataset.id);
       if (!p || p.autorId !== db.sessao) return;
       if (!confirm('Tem certeza que deseja excluir a obra "' + p.titulo + '"?')) return;
-      db.posts = db.posts.filter(x => x.id !== p.id);
-      salvar();
-      fecharModal();
-      renderizar();
-      aviso('Obra excluída com sucesso.');
+      try {
+        await window.CulturaAPI.deletePost(p.id);
+        db.posts = db.posts.filter(x => x.id !== p.id);
+        fecharModal();
+        renderizar();
+        aviso('Obra excluída com sucesso.');
+      } catch (err) {
+        aviso(err.message, true);
+      }
     },
-    'curtir'(el, e) {
+    async 'curtir'(el, e) {
       if (e) e.stopPropagation();
       const eu = usuarioAtual();
       if (!eu) {
@@ -1111,12 +1088,14 @@
       }
       const p = db.posts.find(x => x.id === el.dataset.id);
       if (!p) return;
-      const i = p.curtidas.indexOf(db.sessao);
-      if (i >= 0) p.curtidas.splice(i, 1);
-      else p.curtidas.push(db.sessao);
-      salvar();
-      if (ui.obraDetalheId) abrirModalDetalhes(ui.obraDetalheId);
-      else renderizar();
+      try {
+        const res = await window.CulturaAPI.toggleLike(p.id);
+        p.curtidas = res.curtidas || [];
+        if (ui.obraDetalheId) abrirModalDetalhes(ui.obraDetalheId);
+        else renderizar();
+      } catch (err) {
+        aviso(err.message, true);
+      }
     },
     'fechar-modal'() { fecharModal(); },
     'fechar-modal-fundo'(el, e) { if (e.target === el) fecharModal(); },
@@ -1198,14 +1177,17 @@
     if (!input || !input.files || !input.files[0]) return;
     const tipo = input.dataset.imagem;
     try {
-      const url = await lerImagem(input.files[0], tipo === 'avatar' ? 400 : 1200);
+      const dataUrl = await lerImagem(input.files[0], tipo === 'avatar' ? 400 : 1200);
+      aviso('Enviando imagem...');
+      const uploaded = await window.CulturaAPI.uploadImage(dataUrl, tipo === 'avatar' ? 'avatars' : 'obras');
       if (tipo === 'avatar') {
-        ui.avatarPendente = url;
+        ui.avatarPendente = uploaded.url;
         atualizarPreviaAvatar();
       } else {
-        ui.imagemPendente = url;
-        atualizarPreviaObra(url);
+        ui.imagemPendente = uploaded.url;
+        atualizarPreviaObra(uploaded.url);
       }
+      aviso('Imagem carregada!');
     } catch (err) {
       aviso(err.message, true);
     } finally {
@@ -1214,89 +1196,94 @@
   });
 
   const formularios = {
-    login(form, d) {
+    async login(form, d) {
       const email = String(d.email || '').trim().toLowerCase();
-      const u = db.usuarios.find(x => x.email.toLowerCase() === email && x.senha === d.senha);
       if (!email || !d.senha) return mostrarErro(form, 'Preencha seu e-mail e senha.');
-      if (!u) return mostrarErro(form, 'E-mail ou senha incorretos.');
-      db.sessao = u.id;
-      salvar();
-      irPara('#/inicio');
-      aviso('Bem-vindo(a) de volta, ' + u.nome.split(' ')[0] + '!');
+      try {
+        const res = await window.CulturaAPI.login(email, d.senha);
+        sincronizarUsuarioNaLista(res.user);
+        db.sessao = res.user.id;
+        irPara('#/inicio');
+        aviso('Bem-vindo(a) de volta, ' + res.user.nome.split(' ')[0] + '!');
+      } catch (err) {
+        mostrarErro(form, err.message);
+      }
     },
 
-    cadastro(form, d) {
+    async cadastro(form, d) {
       const nome = String(d.nome || '').trim();
       const email = String(d.email || '').trim().toLowerCase();
       const oficio = String(d.oficio || '').trim();
       if (!nome || !email || !oficio || !d.senha) return mostrarErro(form, 'Preencha nome, ofício, e-mail e senha.');
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return mostrarErro(form, 'Digite um e-mail válido.');
       if (d.senha.length < 6) return mostrarErro(form, 'A senha precisa ter pelo menos 6 caracteres.');
-      if (db.usuarios.some(u => u.email.toLowerCase() === email)) return mostrarErro(form, 'Já existe uma conta com este e-mail.');
 
-      const u = {
-        id: novoId('u'),
-        nome: nome,
-        email: email,
-        senha: d.senha,
-        oficio: oficio,
-        cidade: String(d.cidade || 'São Luís, MA').trim(),
-        cor: CORES_AVATAR[db.usuarios.length % CORES_AVATAR.length],
-        avatar: null,
-        sobre: { historia: '', inspiracoes: '', tecnicas: '' },
-        contato: {
+      try {
+        const res = await window.CulturaAPI.register({
+          nome,
+          email,
+          oficio,
+          senha: d.senha,
+          cidade: String(d.cidade || 'São Luís, MA').trim(),
           instagram: String(d.instagram || '').trim(),
           whatsapp: String(d.whatsapp || '').trim()
-        },
-        criadoEm: Date.now()
-      };
-      db.usuarios.push(u);
-      db.sessao = u.id;
-      if (!salvar()) return;
-      irPara('#/inicio');
-      aviso('Perfil criado! Você já pode publicar suas obras no Cultura em Rede.');
+        });
+        if (res.requiresEmailConfirmation) {
+          aviso(res.message);
+          irPara('#/login');
+          return;
+        }
+        sincronizarUsuarioNaLista(res.user);
+        db.sessao = res.user.id;
+        irPara('#/inicio');
+        aviso('Perfil criado! Você já pode publicar suas obras no Cultura em Rede.');
+      } catch (err) {
+        mostrarErro(form, err.message);
+      }
     },
 
-    obra(form, d) {
+    async obra(form, d) {
       const titulo = String(d.titulo || '').trim();
       const tecnica = String(d.tecnica || '').trim();
       const descricao = String(d.descricao || '').trim();
       if (!titulo || !tecnica || !descricao) return mostrarErro(form, 'Preencha título, técnica e descrição da obra.');
 
       const id = form.dataset.id;
-      if (id) {
-        const p = db.posts.find(x => x.id === id);
-        if (!p || p.autorId !== db.sessao) return fecharModal();
-        const anterior = JSON.stringify(p);
-        if (p.tecnica !== tecnica && !p.imagem) p.arte = arteParaTecnica(tecnica);
-        Object.assign(p, { titulo: titulo, tecnica: tecnica, descricao: descricao, editadoEm: Date.now() });
-        if (ui.imagemPendente !== undefined) p.imagem = ui.imagemPendente;
-        if (!p.arte) p.arte = arteParaTecnica(tecnica);
-        if (!salvar()) { Object.assign(p, JSON.parse(anterior)); return; }
-        aviso('Obra atualizada.');
-      } else {
-        const p = {
-          id: novoId('p'),
-          autorId: db.sessao,
-          titulo: titulo,
-          descricao: descricao,
-          tecnica: tecnica,
-          imagem: ui.imagemPendente || null,
-          arte: arteParaTecnica(tecnica),
-          criadoEm: Date.now(),
-          curtidas: [],
-          comentarios: []
-        };
-        db.posts.unshift(p); // Coloca a nova obra no topo
-        if (!salvar()) { db.posts.shift(); return; }
-        ui.filtro = 'Todas';
-        aviso('Obra publicada com sucesso na galeria!');
+      try {
+        if (id) {
+          const atual = db.posts.find(x => x.id === id);
+          if (!atual || atual.autorId !== db.sessao) return fecharModal();
+          const payload = {
+            titulo,
+            tecnica,
+            descricao,
+            arte: atual.tecnica !== tecnica && !atual.imagem ? arteParaTecnica(tecnica) : atual.arte
+          };
+          if (ui.imagemPendente !== undefined) payload.imagem = ui.imagemPendente;
+          const res = await window.CulturaAPI.updatePost(id, payload);
+          const idx = db.posts.findIndex(x => x.id === id);
+          if (idx >= 0) db.posts[idx] = res.post;
+          aviso('Obra atualizada.');
+        } else {
+          const res = await window.CulturaAPI.createPost({
+            titulo,
+            tecnica,
+            descricao,
+            imagem: ui.imagemPendente || null,
+            arte: arteParaTecnica(tecnica)
+          });
+          db.posts.unshift(res.post);
+          ui.filtro = 'Todas';
+          aviso('Obra publicada com sucesso na galeria!');
+        }
+        fecharModal();
+        renderizar();
+      } catch (err) {
+        mostrarErro(form, err.message);
       }
-      fecharModal();
-      renderizar();
     },
 
-    comentar(form, d) {
+    async comentar(form, d) {
       const texto = String(d.texto || '').trim();
       if (!texto) return;
       const eu = usuarioAtual();
@@ -1304,37 +1291,48 @@
         aviso('Entre na sua conta para enviar um comentário.');
         return;
       }
-      const p = db.posts.find(x => x.id === form.dataset.id);
+      const postId = form.dataset.id;
+      const p = db.posts.find(x => x.id === postId);
       if (!p) return;
-      p.comentarios.push({ id: novoId('c'), autorId: db.sessao, texto: texto, criadoEm: Date.now() });
-      salvar();
-      if (ui.obraDetalheId) abrirModalDetalhes(ui.obraDetalheId);
-      else renderizar();
+      try {
+        const res = await window.CulturaAPI.addComment(postId, texto);
+        p.comentarios.push(res.comment);
+        if (ui.obraDetalheId) abrirModalDetalhes(ui.obraDetalheId);
+        else renderizar();
+      } catch (err) {
+        aviso(err.message, true);
+      }
     },
 
-    perfil(form, d) {
+    async perfil(form, d) {
       const nome = String(d.nome || '').trim();
       if (!nome) return mostrarErro(form, 'O nome não pode ficar em branco.');
-      const eu = usuarioAtual();
-      const anterior = JSON.stringify(eu);
-      eu.nome = nome;
-      eu.oficio = String(d.oficio || '').trim();
-      eu.cidade = String(d.cidade || '').trim();
-      eu.sobre = {
-        historia: String(d.historia || '').trim(),
-        inspiracoes: String(d.inspiracoes || '').trim(),
-        tecnicas: String(d.tecnicas || '').trim()
+      const payload = {
+        nome,
+        oficio: String(d.oficio || '').trim(),
+        cidade: String(d.cidade || '').trim(),
+        sobre: {
+          historia: String(d.historia || '').trim(),
+          inspiracoes: String(d.inspiracoes || '').trim(),
+          tecnicas: String(d.tecnicas || '').trim()
+        },
+        contato: {
+          instagram: String(d.instagram || '').trim(),
+          whatsapp: String(d.whatsapp || '').trim()
+        }
       };
-      eu.contato = {
-        instagram: String(d.instagram || '').trim(),
-        whatsapp: String(d.whatsapp || '').trim()
-      };
-      if (ui.avatarPendente !== undefined) eu.avatar = ui.avatarPendente;
-      if (!salvar()) { Object.assign(eu, JSON.parse(anterior)); return; }
-      ui.editandoPerfil = false;
-      ui.avatarPendente = undefined;
-      renderizar();
-      aviso('Perfil de produtor atualizado.');
+      if (ui.avatarPendente !== undefined) payload.avatar = ui.avatarPendente;
+
+      try {
+        const res = await window.CulturaAPI.updateProfile(payload);
+        sincronizarUsuarioNaLista(res.user);
+        ui.editandoPerfil = false;
+        ui.avatarPendente = undefined;
+        renderizar();
+        aviso('Perfil de produtor atualizado.');
+      } catch (err) {
+        mostrarErro(form, err.message);
+      }
     }
   };
 
@@ -1353,4 +1351,5 @@
   document.getElementById('lista-tecnicas').innerHTML = TECNICAS.map(t => '<option value="' + esc(t) + '">').join('');
   window.addEventListener('hashchange', () => { fecharModal(); renderizar(); });
   renderizar();
+  carregarDados();
 })();
